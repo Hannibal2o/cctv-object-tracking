@@ -1,0 +1,21 @@
+# Virtual environments
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Benchmark outputs
+*.csv
+
+# Legacy Q-TinySAM upstream repo & binary weights (not used by OpenCV tracker)
+TinySAM/
+weights/
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
