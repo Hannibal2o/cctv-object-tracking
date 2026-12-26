@@ -9,14 +9,27 @@ from typing import Optional, Tuple
 
 import cv2
 
+from enhanced_tracking import EnhancedCSRTConfig, TrackingState
 from trackers import BBox, create_tracker, validate_bbox
 
-WINDOW_NAME = "OpenCV CSRT / KCF - CCTV Object Tracking"
+WINDOW_NAME = "OpenCV CSRT / KCF / Enhanced CSRT - CCTV Object Tracking"
 
 COLOR_TRACKING = (0, 220, 0)
+COLOR_UNCERTAIN = (0, 200, 255)
+COLOR_REINITIALIZED = (255, 255, 0)
+COLOR_RECOVERING = (255, 100, 255)
 COLOR_LOST = (0, 0, 255)
 COLOR_DRAG = (255, 200, 0)
 COLOR_CENTER = (0, 0, 255)
+
+STATE_COLORS = {
+    "TRACKING": COLOR_TRACKING,
+    "UNCERTAIN": COLOR_UNCERTAIN,
+    "REINITIALIZED": COLOR_REINITIALIZED,
+    "RECOVERING": COLOR_RECOVERING,
+    "LOST": COLOR_LOST,
+    "IDLE": (0, 200, 255),
+}
 
 
 class SharedState:
@@ -48,10 +61,17 @@ class SharedState:
 
         # Output state read by display thread
         self.tracker_type = initial_tracker.lower()
-        self.tracker_name = "CSRT" if self.tracker_type == "csrt" else "KCF"
-        self.tracking_status = "IDLE"  # IDLE | TRACKING | LOST
+        if self.tracker_type == "csrt":
+            self.tracker_name = "CSRT"
+        elif self.tracker_type == "kcf":
+            self.tracker_name = "KCF"
+        else:
+            self.tracker_name = "CSRT-Enhanced"
+        self.tracking_status = "IDLE"  # IDLE | TRACKING | UNCERTAIN | RECOVERING | REINITIALIZED | LOST
         self.bbox: Optional[BBox] = None
         self.center: Optional[Tuple[int, int]] = None
+        self.predicted_center: Optional[Tuple[float, float]] = None
+        self.confidence: Optional[float] = None
         self.processing_fps = 0.0
         self.update_ms = 0.0
         self.frame_dims: Optional[Tuple[int, int]] = None
@@ -128,12 +148,12 @@ def capture_worker(cap: cv2.VideoCapture, is_camera: bool, state: SharedState) -
 # TRACKING THREAD
 # ============================================================
 
-def processing_worker(state: SharedState) -> None:
+def processing_worker(state: SharedState, enhanced_config: Optional[EnhancedCSRTConfig] = None) -> None:
     """Process each unique captured frame with the active tracker."""
     with state.lock:
         active_type = state.tracker_type
 
-    tracker = create_tracker(active_type)
+    tracker = create_tracker(active_type, config=enhanced_config)
     last_processed_id = -1
 
     proc_count = 0
@@ -204,10 +224,12 @@ def processing_worker(state: SharedState) -> None:
                     new_type = cmd.split(":", 1)[1]
                     if new_type != active_type:
                         active_type = new_type
-                        tracker = create_tracker(active_type)
+                        tracker = create_tracker(active_type, config=enhanced_config)
                     with state.lock:
                         state.tracker_type = active_type
                         state.tracker_name = tracker.name
+                        state.confidence = tracker.confidence
+                        state.predicted_center = None
                         state.error = None
 
                     if init_bbox is None and last_valid is not None:
@@ -250,26 +272,41 @@ def processing_worker(state: SharedState) -> None:
                             state.center = None
                             state.error = f"{tracker.name} init failed"
             else:
-                # Normal per-frame update only when actively tracking
+                # Normal per-frame update when active (including UNCERTAIN / RECOVERING / REINITIALIZED)
                 with state.lock:
-                    currently_tracking = state.tracking_status == "TRACKING"
+                    currently_active = state.tracking_status in (
+                        "TRACKING",
+                        "UNCERTAIN",
+                        "RECOVERING",
+                        "REINITIALIZED",
+                    )
 
-                if currently_tracking:
+                if currently_active:
                     t0 = time.perf_counter()
                     ok_upd, new_bbox = tracker.update(frame)
                     update_ms = (time.perf_counter() - t0) * 1000.0
 
+                    tracker_state = getattr(tracker, "state", None)
+                    pred_c = getattr(tracker, "predicted_center", None)
+                    conf_val = tracker.confidence
+
                     with state.lock:
                         state.update_ms = update_ms
+                        state.confidence = conf_val
+                        state.predicted_center = pred_c
+
+                        if tracker_state is not None:
+                            state.tracking_status = tracker_state.value
+                        else:
+                            state.tracking_status = "TRACKING" if (ok_upd and new_bbox is not None) else "LOST"
+
                         if ok_upd and new_bbox is not None:
-                            state.tracking_status = "TRACKING"
                             state.bbox = new_bbox
                             state.center = bbox_center(new_bbox)
-                            state.last_valid_bbox = new_bbox
+                            if state.tracking_status in ("TRACKING", "REINITIALIZED"):
+                                state.last_valid_bbox = new_bbox
                             state.error = None
                         else:
-                            # Do not silently reinitialize a lost tracker
-                            state.tracking_status = "LOST"
                             state.center = None
 
             # Processing FPS counts unique frames handled by this loop
@@ -352,17 +389,26 @@ def draw_overlays(
         p2 = (int(round(max(x0, x1) / scale_x)), int(round(max(y0, y1) / scale_y)))
         cv2.rectangle(display_frame, p1, p2, COLOR_DRAG, 2)
 
-    # Draw tracked bounding box and center
-    if snapshot["bbox"] is not None and snapshot["tracking_status"] == "TRACKING":
+    # Draw tracked bounding box with state-specific color
+    status_str = snapshot["tracking_status"]
+    box_color = STATE_COLORS.get(status_str, COLOR_TRACKING)
+
+    if snapshot["bbox"] is not None and status_str in ("TRACKING", "UNCERTAIN", "REINITIALIZED"):
         bx, by, bw, bh = snapshot["bbox"]
         p1 = (int(round(bx / scale_x)), int(round(by / scale_y)))
         p2 = (int(round((bx + bw) / scale_x)), int(round((by + bh) / scale_y)))
-        cv2.rectangle(display_frame, p1, p2, COLOR_TRACKING, 2)
+        cv2.rectangle(display_frame, p1, p2, box_color, 2)
 
         if snapshot["center"] is not None:
             cx, cy = snapshot["center"]
             dc = (int(round(cx / scale_x)), int(round(cy / scale_y)))
             cv2.circle(display_frame, dc, 4, COLOR_CENTER, -1)
+
+    # Draw Kalman predicted center during UNCERTAIN or RECOVERING
+    if snapshot["predicted_center"] is not None and status_str in ("UNCERTAIN", "RECOVERING"):
+        px, py = snapshot["predicted_center"]
+        dpc = (int(round(px / scale_x)), int(round(py / scale_y)))
+        cv2.drawMarker(display_frame, dpc, COLOR_RECOVERING, cv2.MARKER_CROSS, 14, 2)
 
     dims_str = (
         f"{snapshot['frame_dims'][0]}x{snapshot['frame_dims'][1]}"
@@ -374,18 +420,23 @@ def draw_overlays(
         if snapshot["center"] is not None
         else "N/A"
     )
+    conf_str = (
+        f"  |  App. Score: {snapshot['confidence']:.2f}"
+        if snapshot["confidence"] is not None
+        else ""
+    )
 
     lines = [
-        f"Tracker: {snapshot['tracker_name']}  |  Status: {snapshot['tracking_status']}",
+        f"Tracker: {snapshot['tracker_name']}  |  Status: {status_str}{conf_str}",
         f"Output FPS: {output_fps:.1f}  |  Processing FPS: {snapshot['processing_fps']:.1f}",
         f"Update time: {snapshot['update_ms']:.2f} ms  |  Frame: {dims_str}",
         f"Center: {center_str}",
-        "LMB: Draw Box | 1: CSRT | 2: KCF | R: Reset | C: Clear | Q/ESC: Exit",
+        "LMB: Box | 1: CSRT | 2: KCF | 3: CSRT-Enh | R: Reset | C: Clear | Q/ESC: Exit",
     ]
     if snapshot["error"]:
         lines.append(f"Note: {snapshot['error'][:60]}")
 
-    panel_w = min(620, w)
+    panel_w = min(680, w)
     panel_h = min(22 + len(lines) * 24, h)
 
     overlay = display_frame.copy()
@@ -398,12 +449,7 @@ def draw_overlays(
             break
         color = (255, 255, 255)
         if idx == 0:
-            if snapshot["tracking_status"] == "TRACKING":
-                color = (0, 255, 0)
-            elif snapshot["tracking_status"] == "LOST":
-                color = (0, 80, 255)
-            else:
-                color = (0, 200, 255)
+            color = box_color
         elif idx == 1:
             color = (255, 255, 0)
         elif idx == 4:
@@ -434,6 +480,7 @@ def run_single_tracker_benchmark(
     max_frames: int = 0,
     show_display: bool = True,
     display_width: int = 1280,
+    enhanced_config: Optional[EnhancedCSRTConfig] = None,
 ) -> dict:
     """Run one tracker sequentially from frame 0 with the exact same initial bbox."""
     cap = cv2.VideoCapture(source)
@@ -449,7 +496,7 @@ def run_single_tracker_benchmark(
         if valid_bbox is None:
             raise ValueError(f"Initial bounding box {initial_bbox} is invalid for frame {first_frame.shape[:2]}.")
 
-        tracker = create_tracker(tracker_type)
+        tracker = create_tracker(tracker_type, config=enhanced_config)
         if not tracker.init(first_frame, valid_bbox):
             raise RuntimeError(f"Failed to initialize {tracker.name} on first frame.")
 
@@ -560,9 +607,12 @@ def run_benchmark(args) -> None:
         if initial_bbox[2] <= 0 or initial_bbox[3] <= 0:
             raise RuntimeError("Benchmark cancelled: no valid bounding box selected.")
 
+    enhanced_config = build_enhanced_config(args)
+    tracker_list = [t.strip() for t in args.benchmark_trackers.split(",") if t.strip()]
+
     results = []
     try:
-        for tracker_type in ("csrt", "kcf"):
+        for tracker_type in tracker_list:
             print(f"[BENCHMARK] Running {tracker_type.upper()}...")
             res = run_single_tracker_benchmark(
                 tracker_type=tracker_type,
@@ -571,6 +621,7 @@ def run_benchmark(args) -> None:
                 max_frames=args.max_frames,
                 show_display=not args.no_display,
                 display_width=args.display_width,
+                enhanced_config=enhanced_config,
             )
             results.append(res)
     finally:
@@ -622,6 +673,8 @@ def run_interactive(args) -> None:
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
     cv2.setMouseCallback(WINDOW_NAME, mouse_callback, state)
 
+    enhanced_config = build_enhanced_config(args)
+
     capture_thread = threading.Thread(
         target=capture_worker,
         args=(cap, is_camera, state),
@@ -629,7 +682,7 @@ def run_interactive(args) -> None:
     )
     processing_thread = threading.Thread(
         target=processing_worker,
-        args=(state,),
+        args=(state, enhanced_config),
         daemon=True,
     )
 
@@ -637,10 +690,10 @@ def run_interactive(args) -> None:
     processing_thread.start()
 
     print("\n====================================")
-    print("OpenCV CSRT / KCF CCTV Tracking")
+    print("OpenCV CSRT / KCF / Enhanced CSRT Tracking")
     print(f"Initial tracker: {state.tracker_name}")
     print("Left-click & drag: Select object")
-    print("1: Switch to CSRT | 2: Switch to KCF")
+    print("1: CSRT | 2: KCF | 3: CSRT-Enhanced")
     print("R: Reset tracker  | C: Clear selection")
     print("Q / ESC: Exit")
     print("====================================\n")
@@ -662,6 +715,8 @@ def run_interactive(args) -> None:
                     "tracking_status": state.tracking_status,
                     "bbox": state.bbox,
                     "center": state.center,
+                    "predicted_center": state.predicted_center,
+                    "confidence": state.confidence,
                     "processing_fps": state.processing_fps,
                     "update_ms": state.update_ms,
                     "frame_dims": state.frame_dims,
@@ -721,6 +776,9 @@ def run_interactive(args) -> None:
             elif key == ord("2"):
                 with state.lock:
                     state.pending_command = "switch:kcf"
+            elif key == ord("3"):
+                with state.lock:
+                    state.pending_command = "switch:csrt_enhanced"
 
             if done:
                 break
@@ -738,9 +796,19 @@ def run_interactive(args) -> None:
         print("[INFO] Application stopped.")
 
 
+def build_enhanced_config(args) -> EnhancedCSRTConfig:
+    return EnhancedCSRTConfig(
+        high_conf_threshold=args.high_conf_thresh,
+        low_conf_threshold=args.low_conf_thresh,
+        recovery_threshold=args.recovery_thresh,
+        recovery_timeout_frames=args.recovery_timeout,
+        max_search_radius=args.max_search_radius,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="CPU-only class-agnostic CCTV object tracking (OpenCV CSRT & KCF)"
+        description="CPU-only class-agnostic CCTV object tracking (OpenCV CSRT, KCF & Enhanced CSRT)"
     )
     parser.add_argument(
         "--source",
@@ -751,9 +819,9 @@ def main() -> None:
     parser.add_argument(
         "--tracker",
         type=str,
-        choices=["csrt", "kcf"],
-        default="csrt",
-        help="Initial tracker (csrt or kcf)",
+        choices=["csrt", "kcf", "csrt_enhanced"],
+        default="csrt_enhanced",
+        help="Initial tracker (csrt, kcf, or csrt_enhanced)",
     )
     parser.add_argument(
         "--display-width",
@@ -770,7 +838,13 @@ def main() -> None:
     parser.add_argument(
         "--benchmark",
         action="store_true",
-        help="Run sequential CSRT vs KCF benchmark on the same source and initial bbox",
+        help="Run sequential tracker benchmark on the same source and initial bbox",
+    )
+    parser.add_argument(
+        "--benchmark-trackers",
+        type=str,
+        default="csrt,csrt_enhanced",
+        help="Comma-separated trackers for benchmark mode (e.g. csrt,csrt_enhanced,kcf)",
     )
     parser.add_argument(
         "--bbox",
@@ -794,6 +868,36 @@ def main() -> None:
         "--no-display",
         action="store_true",
         help="Run benchmark mode without GUI window",
+    )
+    parser.add_argument(
+        "--high-conf-thresh",
+        type=float,
+        default=0.65,
+        help="Enhanced CSRT high appearance confidence threshold",
+    )
+    parser.add_argument(
+        "--low-conf-thresh",
+        type=float,
+        default=0.42,
+        help="Enhanced CSRT low appearance confidence threshold",
+    )
+    parser.add_argument(
+        "--recovery-thresh",
+        type=float,
+        default=0.58,
+        help="Enhanced CSRT recovery candidate similarity threshold",
+    )
+    parser.add_argument(
+        "--recovery-timeout",
+        type=int,
+        default=60,
+        help="Enhanced CSRT recovery timeout in frames",
+    )
+    parser.add_argument(
+        "--max-search-radius",
+        type=int,
+        default=200,
+        help="Enhanced CSRT maximum local search radius in pixels",
     )
 
     args = parser.parse_args()
